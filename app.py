@@ -67,15 +67,15 @@ def preprocess_features(frame, scaler_obj=None):
         df[SCALER_COLS] = scaler_obj.transform(df[SCALER_COLS])
     return df[MODEL_COLS]
 
-def read_threshold(model_name):
+def read_threshold(model_name, fallback=0.5):
     cfg = MODEL_DIR / "threshold.json"
     if cfg.exists():
         try:
             data = json.loads(cfg.read_text(encoding="utf-8"))
-            return float(data.get(model_name, data.get("threshold", 0.5)))
+            return float(data.get(model_name, data.get("threshold", fallback)))
         except Exception:
             pass
-    return 0.5
+    return fallback
 
 def predict_fraud_probability(model, frame, scaler_obj=None):
     if not hasattr(model, "predict_proba"):
@@ -104,10 +104,17 @@ def save_rows(rows):
 
 active_scaler = load_artifact(scaler_paths[0]) if scaler_paths else None
 
+# جعل LightGBM_Tuned هو الاختيار الافتراضي في القائمة لو موجود
+default_idx = 0
+for idx, p in enumerate(model_paths):
+    if "lightgbm" in p.stem.lower() or "best" in p.stem.lower():
+        default_idx = idx
+        break
+
 with st.sidebar:
     st.header("⚙️ Model settings")
     if model_paths:
-        selected_path = st.selectbox("Active model", model_paths, format_func=lambda p: p.stem)
+        selected_path = st.selectbox("Primary (Best) model", model_paths, index=default_idx, format_func=lambda p: p.stem)
         default_th = read_threshold(selected_path.stem)
         threshold = st.slider("Fraud threshold", min_value=0.05, max_value=0.95, value=float(default_th), step=0.05)
         st.metric("Active threshold", f"{threshold:.2f}")
@@ -154,14 +161,14 @@ with overview:
 1. Receive transaction features (`Time`, `Amount`, `V1–V28`)  
 2. Compute engineered features (`Hour`, `Log_Amount`)  
 3. Apply saved `RobustScaler` and select top 24 features  
-4. Estimate fraud probability via `LightGBM Tuned`  
-5. Compare probability with threshold and log decision
+4. Score transaction via primary model & compare all deployed models  
+5. Compare probabilities with threshold and log decision
         """)
     with right:
         st.markdown("#### Current deployment status")
         st.info("Dashboard is live and connected.")
         if selected_path:
-            st.success(f"Model loaded: **{selected_path.stem}**")
+            st.success(f"Primary model: **{selected_path.stem}** ({len(model_paths)} models loaded)")
         else:
             st.warning("Waiting for the trained model files.")
     if total_count:
@@ -215,7 +222,6 @@ with analyze:
             st.rerun()
 
         try:
-            model = load_artifact(selected_path)
             with st.form("single_form"):
                 a, b = st.columns(2)
                 time_value = a.number_input("Time", min_value=0.0, key="single_time")
@@ -230,25 +236,58 @@ with analyze:
                             key_name, format="%.6f", key=f"single_{i}"
                         )
                 submitted = st.form_submit_button("Run fraud analysis", type="primary", width="stretch")
+
             if submitted:
                 row = {"Time": time_value, "Amount": amount_value, **v}
                 X = pd.DataFrame([row], columns=RAW_FEATURES)
-                probability = float(predict_fraud_probability(model, X, active_scaler)[0])
-                decision = "Fraudulent" if probability >= threshold else "Legitimate"
-                x, y = st.columns(2)
-                x.metric("Fraud probability", f"{probability:.2%}")
-                y.metric("Decision", decision)
+
+                # حساب النتيجة لكل الموديلات المرفوعة
+                comparison_rows = []
+                for m_path in model_paths:
+                    m_obj = load_artifact(m_path)
+                    m_th = threshold if m_path == selected_path else read_threshold(m_path.stem, fallback=threshold)
+                    prob = float(predict_fraud_probability(m_obj, X, active_scaler)[0])
+                    dec = "Fraudulent" if prob >= m_th else "Legitimate"
+                    comparison_rows.append({
+                        "Model": m_path.stem,
+                        "Role": "⭐ Primary" if m_path == selected_path else "Comparison",
+                        "Fraud Probability": f"{prob:.2%}",
+                        "Raw_Prob": prob,
+                        "Threshold": m_th,
+                        "Decision": dec
+                    })
+
+                comp_df = pd.DataFrame(comparison_rows)
+
+                # 1. عرض نتيجة الموديل الأساسي (Best Model) أولاً
+                primary_row = comp_df[comp_df["Model"] == selected_path.stem].iloc[0]
+                probability = float(primary_row["Raw_Prob"])
+                decision = primary_row["Decision"]
+                fraud_votes = int((comp_df["Decision"] == "Fraudulent").sum())
+
+                x, y, z = st.columns(3)
+                x.metric(f"Fraud probability ({selected_path.stem})", f"{probability:.2%}")
+                y.metric("Primary Decision", decision)
+                z.metric("Models Consensus (Fraud)", f"{fraud_votes} / {len(comp_df)}")
+
                 st.progress(max(0.0, min(1.0, probability)))
                 if decision == "Fraudulent":
                     st.error("🚨 Potential fraud detected — flag for review.")
                 else:
                     st.success("✅ No fraud alert — transaction classified as legitimate.")
+
+                # 2. جدول مقارنة باقي الموديلات لنفس المعاملة
+                if len(comp_df) > 1:
+                    st.markdown("#### 🔄 Cross-model comparison for this transaction")
+                    st.dataframe(comp_df.drop(columns=["Raw_Prob"]), width="stretch", hide_index=True)
+
                 st.session_state["pending_log"] = {
                     "timestamp": datetime.now().isoformat(timespec="seconds"),
                     "model": selected_path.stem, "amount": amount_value,
                     "fraud_probability": probability, "threshold": threshold,
                     "decision": decision
                 }
+
             if "pending_log" in st.session_state:
                 if st.button("Save this result to transaction history"):
                     save_rows([st.session_state.pop("pending_log")])
@@ -278,21 +317,55 @@ with batch:
                     st.error("Required input columns contain missing values.")
                 else:
                     if st.button("Analyze uploaded transactions", type="primary"):
-                        model = load_artifact(selected_path)
-                        probabilities = predict_fraud_probability(model, data, active_scaler)
                         results = data.copy()
-                        results["Fraud_Probability"] = probabilities
-                        results["Decision"] = ["Fraudulent" if p >= threshold else "Legitimate" for p in probabilities]
+                        batch_summary = []
+
+                        for m_path in model_paths:
+                            m_obj = load_artifact(m_path)
+                            m_th = threshold if m_path == selected_path else read_threshold(m_path.stem, fallback=threshold)
+                            probs = predict_fraud_probability(m_obj, data, active_scaler)
+                            decs = ["Fraudulent" if p >= m_th else "Legitimate" for p in probs]
+
+                            results[f"{m_path.stem}_Prob"] = probs
+                            results[f"{m_path.stem}_Decision"] = decs
+
+                            f_cnt = sum(1 for d in decs if d == "Fraudulent")
+                            l_cnt = len(decs) - f_cnt
+                            batch_summary.append({
+                                "Model": m_path.stem,
+                                "Role": "⭐ Primary" if m_path == selected_path else "Comparison",
+                                "Threshold": m_th,
+                                "Fraud Alerts": f_cnt,
+                                "Legitimate": l_cnt,
+                                "Fraud Rate": f"{(f_cnt / len(decs)):.2%}" if len(decs) else "0.00%",
+                                "Avg Fraud Prob": f"{float(np.mean(probs)):.2%}"
+                            })
+
+                        active_prob_col = f"{selected_path.stem}_Prob"
+                        active_dec_col = f"{selected_path.stem}_Decision"
+
+                        # 1. ملخص الموديل الأساسي
+                        st.metric(
+                            f"Potential fraud alerts ({selected_path.stem})",
+                            int((results[active_dec_col] == "Fraudulent").sum())
+                        )
+
+                        # 2. جدول مقارنة أداء كل الموديلات على الملف المرفوع
+                        if len(batch_summary) > 1:
+                            st.markdown("#### 🔄 Cross-model batch comparison")
+                            st.dataframe(pd.DataFrame(batch_summary), width="stretch", hide_index=True)
+
+                        st.markdown("#### Transaction-level predictions (first 100 rows)")
                         st.dataframe(results.head(100), width="stretch")
-                        st.metric("Potential fraud alerts", int((results["Decision"] == "Fraudulent").sum()))
-                        st.download_button("Download prediction results",
+
+                        st.download_button("Download prediction results (all models)",
                             data=results.to_csv(index=False).encode("utf-8"),
-                            file_name="fraud_predictions.csv", mime="text/csv")
+                            file_name="fraud_predictions_all_models.csv", mime="text/csv")
                         now = datetime.now().isoformat(timespec="seconds")
                         save_rows([{
                             "timestamp": now, "model": selected_path.stem,
-                            "amount": r["Amount"], "fraud_probability": r["Fraud_Probability"],
-                            "threshold": threshold, "decision": r["Decision"]
+                            "amount": r["Amount"], "fraud_probability": r[active_prob_col],
+                            "threshold": threshold, "decision": r[active_dec_col]
                         } for _, r in results.iterrows()])
                         st.success("Batch results added to transaction history.")
             except Exception as e:
