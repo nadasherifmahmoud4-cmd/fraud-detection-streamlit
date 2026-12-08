@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import torch
+import torch.nn as nn
 
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT
@@ -26,6 +28,25 @@ MODEL_COLS = [
     'Amount', 'Log_Amount', 'Time', 'V8', 'V28', 'V6', 'V27', 'V21'
 ]
 
+# تعريف معمارية الشبكة العصبية (PyTorch DNN) مطابقة للنوتبوك
+class FraudDNN(nn.Module):
+    def __init__(self, input_size=24):
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.Linear(input_size, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1)
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
 st.set_page_config(page_title="Fraud Detection | ML Project", page_icon="💳", layout="wide")
 
 st.markdown("""
@@ -43,18 +64,36 @@ div[data-testid="stTabs"] button {font-weight: 600;}
 
 st.markdown('<div class="hero">', unsafe_allow_html=True)
 st.title("💳 Intelligent Credit Card Fraud Detection")
-st.markdown("**ML-powered transaction risk scoring**  ·  Course deployment dashboard")
+st.markdown("**ML & Deep Learning transaction risk scoring**  ·  Course deployment dashboard")
 st.markdown('<p class="small-note">Analyze transactions, review potential fraud alerts, and compare trained models.</p>', unsafe_allow_html=True)
 st.markdown('</div>', unsafe_allow_html=True)
 
 MODEL_DIR.mkdir(exist_ok=True)
 
-all_files = sorted(list(MODEL_DIR.glob("*.joblib")) + list(MODEL_DIR.glob("*.pkl")))
+all_files = sorted(
+    list(MODEL_DIR.glob("*.joblib"))
+    + list(MODEL_DIR.glob("*.pkl"))
+    + list(MODEL_DIR.glob("*.pth"))
+)
 model_paths = [p for p in all_files if "scaler" not in p.stem.lower()]
 scaler_paths = [p for p in all_files if "scaler" in p.stem.lower()]
 
 @st.cache_resource
 def load_artifact(path):
+    if path.suffix.lower() == ".pth":
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+            in_size = int(checkpoint.get("input_size", len(MODEL_COLS)))
+            dnn_th = float(checkpoint.get("threshold", 0.5))
+            state_dict = checkpoint["state_dict"]
+        else:
+            in_size = len(MODEL_COLS)
+            dnn_th = 0.5
+            state_dict = checkpoint
+        net = FraudDNN(input_size=in_size)
+        net.load_state_dict(state_dict)
+        net.eval()
+        return {"type": "torch", "model": net, "threshold": dnn_th}
     return joblib.load(path)
 
 def preprocess_features(frame, scaler_obj=None):
@@ -67,26 +106,43 @@ def preprocess_features(frame, scaler_obj=None):
         df[SCALER_COLS] = scaler_obj.transform(df[SCALER_COLS])
     return df[MODEL_COLS]
 
-def read_threshold(model_name, fallback=0.5):
+def read_threshold(model_path, fallback=0.5):
+    if model_path.suffix.lower() == ".pth":
+        try:
+            artifact = load_artifact(model_path)
+            return float(artifact.get("threshold", fallback))
+        except Exception:
+            pass
     cfg = MODEL_DIR / "threshold.json"
     if cfg.exists():
         try:
             data = json.loads(cfg.read_text(encoding="utf-8"))
-            return float(data.get(model_name, data.get("threshold", fallback)))
+            return float(data.get(model_path.stem, data.get("threshold", fallback)))
         except Exception:
             pass
     return fallback
 
-def predict_fraud_probability(model, frame, scaler_obj=None):
-    if not hasattr(model, "predict_proba"):
+def predict_fraud_probability(model_artifact, frame, scaler_obj=None):
+    # دعم موديل PyTorch DNN
+    if isinstance(model_artifact, dict) and model_artifact.get("type") == "torch":
+        net = model_artifact["model"]
+        X_ready = preprocess_features(frame, scaler_obj)
+        tensor_x = torch.tensor(X_ready.to_numpy(dtype=np.float32), dtype=torch.float32)
+        with torch.no_grad():
+            logits = net(tensor_x)
+            probs = torch.sigmoid(logits).cpu().numpy().ravel()
+        return probs
+
+    # دعم موديلات Scikit-Learn / XGBoost / LightGBM
+    if not hasattr(model_artifact, "predict_proba"):
         raise ValueError("Selected model must support predict_proba().")
-    expected_n = getattr(model, "n_features_in_", len(MODEL_COLS))
+    expected_n = getattr(model_artifact, "n_features_in_", len(MODEL_COLS))
     if expected_n == len(MODEL_COLS):
         X_ready = preprocess_features(frame, scaler_obj)
     else:
         X_ready = frame[RAW_FEATURES]
-    probs = model.predict_proba(X_ready)
-    classes = list(getattr(model, "classes_", []))
+    probs = model_artifact.predict_proba(X_ready)
+    classes = list(getattr(model_artifact, "classes_", []))
     fraud_index = classes.index(1) if 1 in classes else 1
     return probs[:, fraud_index]
 
@@ -115,14 +171,14 @@ with st.sidebar:
     st.header("⚙️ Model settings")
     if model_paths:
         selected_path = st.selectbox("Primary (Best) model", model_paths, index=default_idx, format_func=lambda p: p.stem)
-        default_th = read_threshold(selected_path.stem)
-        threshold = st.slider("Fraud threshold", min_value=0.05, max_value=0.95, value=float(default_th), step=0.05)
+        default_th = read_threshold(selected_path)
+        threshold = st.slider("Primary model threshold", min_value=0.05, max_value=0.95, value=float(round(default_th, 2)), step=0.01)
         st.metric("Active threshold", f"{threshold:.2f}")
     else:
         selected_path = None
         threshold = 0.5
         st.warning("No trained model loaded yet.")
-        st.caption("Place your model (.pkl or .joblib) and scaler next to app.py.")
+        st.caption("Place your model (.pkl, .joblib, .pth) and scaler next to app.py.")
     
     if active_scaler is not None:
         st.success(f"Scaler loaded: {scaler_paths[0].name}")
@@ -161,8 +217,8 @@ with overview:
 1. Receive transaction features (`Time`, `Amount`, `V1–V28`)  
 2. Compute engineered features (`Hour`, `Log_Amount`)  
 3. Apply saved `RobustScaler` and select top 24 features  
-4. Score transaction via primary model & compare all deployed models  
-5. Compare probabilities with threshold and log decision
+4. Score transaction via primary model & compare all deployed ML/DL models  
+5. Compare probabilities with thresholds and log decision
         """)
     with right:
         st.markdown("#### Current deployment status")
@@ -241,11 +297,10 @@ with analyze:
                 row = {"Time": time_value, "Amount": amount_value, **v}
                 X = pd.DataFrame([row], columns=RAW_FEATURES)
 
-                # حساب النتيجة لكل الموديلات المرفوعة
                 comparison_rows = []
                 for m_path in model_paths:
                     m_obj = load_artifact(m_path)
-                    m_th = threshold if m_path == selected_path else read_threshold(m_path.stem, fallback=threshold)
+                    m_th = threshold if m_path == selected_path else read_threshold(m_path, fallback=0.5)
                     prob = float(predict_fraud_probability(m_obj, X, active_scaler)[0])
                     dec = "Fraudulent" if prob >= m_th else "Legitimate"
                     comparison_rows.append({
@@ -253,13 +308,12 @@ with analyze:
                         "Role": "⭐ Primary" if m_path == selected_path else "Comparison",
                         "Fraud Probability": f"{prob:.2%}",
                         "Raw_Prob": prob,
-                        "Threshold": m_th,
+                        "Threshold": round(m_th, 4),
                         "Decision": dec
                     })
 
                 comp_df = pd.DataFrame(comparison_rows)
 
-                # 1. عرض نتيجة الموديل الأساسي (Best Model) أولاً
                 primary_row = comp_df[comp_df["Model"] == selected_path.stem].iloc[0]
                 probability = float(primary_row["Raw_Prob"])
                 decision = primary_row["Decision"]
@@ -276,7 +330,6 @@ with analyze:
                 else:
                     st.success("✅ No fraud alert — transaction classified as legitimate.")
 
-                # 2. جدول مقارنة باقي الموديلات لنفس المعاملة
                 if len(comp_df) > 1:
                     st.markdown("#### 🔄 Cross-model comparison for this transaction")
                     st.dataframe(comp_df.drop(columns=["Raw_Prob"]), width="stretch", hide_index=True)
@@ -322,7 +375,7 @@ with batch:
 
                         for m_path in model_paths:
                             m_obj = load_artifact(m_path)
-                            m_th = threshold if m_path == selected_path else read_threshold(m_path.stem, fallback=threshold)
+                            m_th = threshold if m_path == selected_path else read_threshold(m_path, fallback=0.5)
                             probs = predict_fraud_probability(m_obj, data, active_scaler)
                             decs = ["Fraudulent" if p >= m_th else "Legitimate" for p in probs]
 
@@ -334,7 +387,7 @@ with batch:
                             batch_summary.append({
                                 "Model": m_path.stem,
                                 "Role": "⭐ Primary" if m_path == selected_path else "Comparison",
-                                "Threshold": m_th,
+                                "Threshold": round(m_th, 4),
                                 "Fraud Alerts": f_cnt,
                                 "Legitimate": l_cnt,
                                 "Fraud Rate": f"{(f_cnt / len(decs)):.2%}" if len(decs) else "0.00%",
@@ -344,13 +397,11 @@ with batch:
                         active_prob_col = f"{selected_path.stem}_Prob"
                         active_dec_col = f"{selected_path.stem}_Decision"
 
-                        # 1. ملخص الموديل الأساسي
                         st.metric(
                             f"Potential fraud alerts ({selected_path.stem})",
                             int((results[active_dec_col] == "Fraudulent").sum())
                         )
 
-                        # 2. جدول مقارنة أداء كل الموديلات على الملف المرفوع
                         if len(batch_summary) > 1:
                             st.markdown("#### 🔄 Cross-model batch comparison")
                             st.dataframe(pd.DataFrame(batch_summary), width="stretch", hide_index=True)
