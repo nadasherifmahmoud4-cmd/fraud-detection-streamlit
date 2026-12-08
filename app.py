@@ -49,7 +49,6 @@ st.markdown('</div>', unsafe_allow_html=True)
 
 MODEL_DIR.mkdir(exist_ok=True)
 
-# البحث عن ملفات الموديلات (.joblib أو .pkl) واستبعاد ملف الـ scaler من قائمة الموديلات
 all_files = sorted(list(MODEL_DIR.glob("*.joblib")) + list(MODEL_DIR.glob("*.pkl")))
 model_paths = [p for p in all_files if "scaler" not in p.stem.lower()]
 scaler_paths = [p for p in all_files if "scaler" in p.stem.lower()]
@@ -81,7 +80,6 @@ def read_threshold(model_name):
 def predict_fraud_probability(model, frame, scaler_obj=None):
     if not hasattr(model, "predict_proba"):
         raise ValueError("Selected model must support predict_proba().")
-    # تجهيز الأعمدة الـ 24 وتطبيق الـ Scaler لو الموديل محتاج 24 عمود
     expected_n = getattr(model, "n_features_in_", len(MODEL_COLS))
     if expected_n == len(MODEL_COLS):
         X_ready = preprocess_features(frame, scaler_obj)
@@ -104,7 +102,6 @@ def save_rows(rows):
     df = pd.DataFrame(rows)
     df.to_csv(LOG_FILE, mode="a", header=not LOG_FILE.exists(), index=False)
 
-# تحميل الـ Scaler لو موجود في فولدر models
 active_scaler = load_artifact(scaler_paths[0]) if scaler_paths else None
 
 with st.sidebar:
@@ -118,12 +115,12 @@ with st.sidebar:
         selected_path = None
         threshold = 0.5
         st.warning("No trained model loaded yet.")
-        st.caption("Place your model (.pkl or .joblib) and scaler inside the 'models' folder.")
+        st.caption("Place your model (.pkl or .joblib) and scaler next to app.py.")
     
     if active_scaler is not None:
         st.success(f"Scaler loaded: {scaler_paths[0].name}")
     else:
-        st.warning("Scaler file not found in models/ (expected *scaler*.pkl or .joblib).")
+        st.warning("Scaler file not found (expected *scaler*.pkl or .joblib).")
         
     st.divider()
     st.caption("Pipeline: Feature Engineering (Hour, Log_Amount) → RobustScaler → 24 Selected Features")
@@ -166,7 +163,7 @@ with overview:
         if selected_path:
             st.success(f"Model loaded: **{selected_path.stem}**")
         else:
-            st.warning("Waiting for the trained model files inside `models/`.")
+            st.warning("Waiting for the trained model files.")
     if total_count:
         chart_data = pd.DataFrame({"Decision": ["Fraudulent", "Legitimate"], "Count": [fraud_count, legit_count]})
         fig = px.pie(chart_data, names="Decision", values="Count", hole=0.58,
@@ -174,55 +171,65 @@ with overview:
                      color="Decision", color_discrete_map={"Fraudulent": "#ef4444", "Legitimate": "#10b981"})
         fig.update_layout(paper_bgcolor="#0b1220", plot_bgcolor="#0b1220",
                           font_color="#f4f7fb", legend_title_text="")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.markdown('<p class="small-note">Charts will populate automatically after transactions are analyzed and saved.</p>', unsafe_allow_html=True)
 
 with analyze:
     st.subheader("Analyze a single transaction")
     if not selected_path:
-        st.warning("This section is ready, but prediction is locked until a trained model is added to the models folder.")
+        st.warning("This section is ready, but prediction is locked until a trained model is added.")
     else:
-        # عينات سريعة للتجربة
-        normal_preset = {f"V{i}": 0.0 for i in range(1, 29)}
-        normal_preset.update({"Time": 40000.0, "Amount": 25.50, "V17": 0.12, "V14": 0.35, "V12": 0.40, "V10": 0.15, "V3": 0.80})
-        
-        fraud_preset = {f"V{i}": 0.0 for i in range(1, 29)}
-        fraud_preset.update({
-            "Time": 14500.0, "Amount": 180.00,
-            "V17": -6.80, "V14": -7.50, "V12": -5.90, "V10": -4.80, "V3": -5.20,
-            "V16": -4.10, "V7": -3.90, "V18": -2.50, "V9": -2.80, "V1": -3.40,
-            "V5": -2.10, "V2": 3.10, "V4": 4.20, "V11": 3.80, "V19": 1.20
-        })
+        normal_preset = {
+            "Time": 40000.0, "Amount": 25.50,
+            "V1": -0.42, "V2": 0.95, "V3": 1.15, "V4": -0.10, "V5": 0.25,
+            "V6": -0.35, "V7": 0.60, "V8": 0.12, "V9": -0.20, "V10": 0.05,
+            "V11": 0.45, "V12": 0.30, "V14": 0.18, "V16": 0.22, "V17": -0.15,
+            "V18": 0.08, "V19": -0.12, "V21": -0.05, "V27": 0.02, "V28": 0.01
+        }
 
-        if "single_vals" not in st.session_state:
-            st.session_state["single_vals"] = normal_preset.copy()
+        fraud_preset = {
+            "Time": 406.0, "Amount": 0.00,
+            "V1": -2.312227, "V2": 1.951992, "V3": -1.609851, "V4": 3.997906,
+            "V5": -0.522188, "V6": -1.426545, "V7": -2.537387, "V8": 1.391657,
+            "V9": -2.770089, "V10": -2.772272, "V11": 3.202033, "V12": -2.899907,
+            "V14": -4.289254, "V16": -1.140747, "V17": -2.830056, "V18": -0.016822,
+            "V19": 0.416956, "V21": 0.517232, "V27": 0.261145, "V28": -0.143276
+        }
+
+        def apply_preset(preset_dict):
+            st.session_state["single_time"] = float(preset_dict.get("Time", 0.0))
+            st.session_state["single_amount"] = float(preset_dict.get("Amount", 0.0))
+            for i in range(1, 29):
+                st.session_state[f"single_{i}"] = float(preset_dict.get(f"V{i}", 0.0))
+
+        if "single_time" not in st.session_state:
+            apply_preset(normal_preset)
 
         p1, p2, _ = st.columns([1, 1, 2])
-        if p1.button("✅ Load Normal sample", use_container_width=True):
-            st.session_state["single_vals"] = normal_preset.copy()
+        if p1.button("✅ Load Normal sample", width="stretch"):
+            apply_preset(normal_preset)
             st.rerun()
-        if p2.button("🚨 Load Fraud sample", use_container_width=True):
-            st.session_state["single_vals"] = fraud_preset.copy()
+        if p2.button("🚨 Load Fraud sample", width="stretch"):
+            apply_preset(fraud_preset)
             st.rerun()
 
         try:
             model = load_artifact(selected_path)
             with st.form("single_form"):
                 a, b = st.columns(2)
-                time_value = a.number_input("Time", min_value=0.0, value=float(st.session_state["single_vals"]["Time"]))
-                amount_value = b.number_input("Amount", min_value=0.0, value=float(st.session_state["single_vals"]["Amount"]))
+                time_value = a.number_input("Time", min_value=0.0, key="single_time")
+                amount_value = b.number_input("Amount", min_value=0.0, key="single_amount")
                 with st.expander("PCA input features (V1–V28)", expanded=False):
                     st.caption("Edit individual V features or use the quick sample buttons above.")
                     v = {}
                     cols = st.columns(4)
                     for i in range(1, 29):
                         key_name = f"V{i}"
-                        v[key_name] = cols[(i-1) % 4].number_input(
-                            key_name, value=float(st.session_state["single_vals"][key_name]),
-                            format="%.6f", key=f"single_{i}"
+                        v[key_name] = cols[(i - 1) % 4].number_input(
+                            key_name, format="%.6f", key=f"single_{i}"
                         )
-                submitted = st.form_submit_button("Run fraud analysis", type="primary", use_container_width=True)
+                submitted = st.form_submit_button("Run fraud analysis", type="primary", width="stretch")
             if submitted:
                 row = {"Time": time_value, "Amount": amount_value, **v}
                 X = pd.DataFrame([row], columns=RAW_FEATURES)
@@ -249,7 +256,6 @@ with analyze:
                     st.rerun()
         except Exception as e:
             st.error(f"Model loading or prediction error: {e}")
-            st.caption("Check that both the model file and scaler file are inside the 'models' folder.")
 
 with batch:
     st.subheader("Batch transaction analysis")
@@ -277,7 +283,7 @@ with batch:
                         results = data.copy()
                         results["Fraud_Probability"] = probabilities
                         results["Decision"] = ["Fraudulent" if p >= threshold else "Legitimate" for p in probabilities]
-                        st.dataframe(results.head(100), use_container_width=True)
+                        st.dataframe(results.head(100), width="stretch")
                         st.metric("Potential fraud alerts", int((results["Decision"] == "Fraudulent").sum()))
                         st.download_button("Download prediction results",
                             data=results.to_csv(index=False).encode("utf-8"),
@@ -297,7 +303,6 @@ with performance:
     if METRICS_FILE.exists():
         metrics = pd.read_csv(METRICS_FILE)
     else:
-        # أرقام المقارنة الفعلية الخاصة بالمشروع
         metrics = pd.DataFrame({
             "Model": [
                 "Logistic Regression", "Random Forest", "XGBoost",
@@ -311,7 +316,7 @@ with performance:
             "AUPRC": [0.7337, 0.8426, 0.8109, 0.8559, 0.1658, 0.8604, 0.7370]
         })
 
-    st.dataframe(metrics, use_container_width=True)
+    st.dataframe(metrics, width="stretch")
     st.success("🏆 **Best Overall Model:** `LightGBM Tuned` achieved the highest **F1-Score (0.8671)**, **AUPRC (0.8604)**, and **Precision (0.9615)**.")
     
     available_metrics = [c for c in ["F1", "AUPRC", "Precision", "Recall", "ROC_AUC", "Accuracy"] if c in metrics.columns]
@@ -324,7 +329,7 @@ with performance:
     fig.update_traces(texttemplate="%{text:.4f}", textposition="outside")
     fig.update_layout(paper_bgcolor="#0b1220", plot_bgcolor="#0b1220",
                       font_color="#f4f7fb", yaxis_range=[0, 1.1], showlegend=False)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 with history:
     st.subheader("Transaction history & fraud alerts")
@@ -332,17 +337,29 @@ with history:
     if current.empty:
         st.info("No saved transactions yet. Analyze a transaction and save the result to populate this page.")
     else:
+        col_dl, col_clr, _ = st.columns([1.2, 1, 2.8])
+        col_dl.download_button(
+            "⬇️ Download transaction log",
+            data=current.to_csv(index=False).encode("utf-8"),
+            file_name="transaction_log.csv",
+            mime="text/csv",
+            width="stretch"
+        )
+        if col_clr.button("🗑️ Clear history", type="secondary", width="stretch"):
+            if LOG_FILE.exists():
+                LOG_FILE.unlink()
+            st.session_state.pop("pending_log", None)
+            st.rerun()
+
         if "decision" in current:
-            st.dataframe(current.sort_values("timestamp", ascending=False), use_container_width=True)
-            st.download_button("Download transaction log",
-                data=current.to_csv(index=False).encode("utf-8"),
-                file_name="transaction_log.csv", mime="text/csv")
+            st.caption(f"Showing latest 1,000 of {len(current):,} logged transactions.")
+            st.dataframe(current.tail(1000).iloc[::-1], width="stretch")
             alerts = current[current["decision"] == "Fraudulent"]
             st.markdown("#### Fraud alerts")
             if alerts.empty:
                 st.success("No fraud alerts in the saved history.")
             else:
-                st.dataframe(alerts.sort_values("timestamp", ascending=False), use_container_width=True)
+                st.dataframe(alerts.tail(1000).iloc[::-1], width="stretch")
 
 st.divider()
 st.caption("Academic prototype only. It is not connected to a real bank or payment gateway. Never enter real card numbers, CVVs, or personal payment details.")
