@@ -1,9 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 streamlit
 pandas
-numpy==2.4.6
+numpy<2.3
 plotly
 scikit-learn==1.6.1
 lightgbm==4.6.0
-xgboost==3.4.1
-joblib==1.6.0
+xgboost
+joblib
 torch
